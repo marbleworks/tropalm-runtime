@@ -1,0 +1,66 @@
+# Builds whisper.cpp's whisper-server for macOS arm64 (Metal) -- the speech to text program the game
+# downloads on an Apple silicon Mac -- and publishes it as a GitHub release of this repository.
+# whisper.cpp publishes no macOS server; the catalog takes its Windows builds from whisper.cpp's own
+# release of the same tag.
+#
+# Lives in the runtime repository (marbleworks/tropalm-runtime) as .github/workflows/build-whisper.yml,
+# beside build-runtime.yml, with tools/runtime/build.py from the game repository at build.py in its
+# root. Inside the game repository (tools/runtime/) it is inert. See tools/runtime/README.md there.
+name: Build whisper-server for macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "whisper.cpp release tag to build (one build.py's WHISPER_TAGS knows the commit of)"
+        default: "b5130"
+      publish:
+        description: "Create the release whisper-server-<tag> with the zip and its catalog entry"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The source, at the tag
+        run: python3 build.py source --program whisper --dest whisper.cpp --commit ${{ inputs.tag }}
+      - name: Build and pack
+        run: python3 build.py build --program whisper --source whisper.cpp --flavour metal --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-macos-metal
+          path: dist/*.zip*
+
+  release:
+    if: inputs.publish
+    needs: [macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: The catalog entry
+        run: |
+          python3 - <<'EOF'
+          import glob, json
+          entries = [json.load(open(p)) for p in sorted(glob.glob("dist/*.zip.json"))]
+          json.dump(entries, open("dist/runtimes.json", "w"), indent=2)
+          with open("summary.md", "w") as out:
+              out.write("Paste into the catalog's `runtimes` (catalog/v1/models.json), raise its revision:\n\n")
+              out.write("```json\n" + json.dumps(entries, indent=2) + "\n```\n")
+          EOF
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: The release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="whisper-server-${{ inputs.tag }}"
+          gh release create "$tag" dist/*.zip dist/runtimes.json --repo "${{ github.repository }}" \
+            --title "$tag" --notes "whisper.cpp ${{ inputs.tag }}, whisper-server for macOS arm64 with Metal. Built by build.py. Licence: MIT (whisper.cpp); licenses/ in the zip."

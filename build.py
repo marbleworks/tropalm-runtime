@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Build the speech server (llama.cpp's llama-server with the POST /tts route of PR #26603) the
-game downloads as a runtime, pack it as one zip, and print the catalog entry for it.
+"""Build a program the game downloads as a runtime, pack it as one zip, and print the catalog entry
+for it. Two programs (--program, llama by default):
 
-    python tools/runtime/build.py source  --dest <dir>                       # clone llama.cpp at the pin
+    llama    the speech server: llama.cpp's llama-server with the POST /tts route of PR #26603.
+    whisper  whisper.cpp's whisper-server, for macOS arm64 (Metal) only: whisper.cpp publishes no
+             macOS server, and the catalog takes its Windows builds from whisper.cpp's own release.
+
+    python tools/runtime/build.py source  --dest <dir> [--program whisper]   # clone the source at the pin
     python tools/runtime/build.py cuda    --version 12.8.1 --dest <dir>      # CUDA toolkit from NVIDIA's redist
-    python tools/runtime/build.py build   --source <dir> --flavour cpu --out <dir> [--cuda-root <dir>]
-    python tools/runtime/build.py entry   <zip> --flavour cpu                # the catalog entry, again
+    python tools/runtime/build.py build   --source <dir> --flavour cpu --out <dir> [--cuda-root <dir>] [--program whisper]
+    python tools/runtime/build.py entry   <zip> --flavour cpu [--program whisper]  # the catalog entry, again
 
-The same script on the owner's machine, on this one and in the workflow (build-runtime.yml), so a
-zip built by hand and a zip the workflow publishes are built the same way. Standard library only.
+The same script on the owner's machine, on this one and in the workflows (build-runtime.yml for the
+speech server, build-whisper.yml for whisper-server), so a zip built by hand and a zip a workflow
+publishes are built the same way. Standard library only.
 
 FLAVOURS. Every one is the upstream release recipe (llama.cpp .github/workflows/release.yml) with
 the server as the only target:
@@ -21,14 +26,15 @@ the server as the only target:
             121a-real): real code for RTX 30 / 40 / 50, PTX the driver compiles for every other card.
             cudart / cuBLAS / cuBLASLt (and nvJitLink where the toolkit has it) ride in the zip.
     vulkan  the same, plus GGML_VULKAN (needs the Vulkan SDK's glslc on PATH).
-    metal   macOS arm64: one static binary, the Metal library embedded.
+    metal   macOS arm64: one static binary, the Metal library embedded. The only flavour of whisper.
 
 On Windows the MSVC runtime (msvcp140 / vcruntime140 / vcruntime140_1 / vcomp140) is copied beside
 the program, app-local, so a machine without the Visual C++ redistributable still starts it.
 
-THE ZIP is flat: llama-server(.exe) at its root, every library beside it, and the licences under
-licenses/. Named llama-tts-server-<commit7>-<os>-<flavour>-<arch>.zip; a <zip>.json beside it is
-the catalog entry (sha256 and bytes measured from the zip written, url in the release's shape).
+THE ZIP is flat: the server (llama-server(.exe) or whisper-server) at its root, every library beside
+it, and the licences under licenses/. Named llama-tts-server-<commit7>-<os>-<flavour>-<arch>.zip or
+whisper-server-<tag>-macos-metal-arm64.zip; a <zip>.json beside it is the catalog entry (sha256 and
+bytes measured from the zip written, url in the release's shape).
 """
 
 import argparse
@@ -47,12 +53,47 @@ import zipfile
 # together with a measurement: the route's request and answer are what QwenTtsEngine speaks.
 PIN = "435d4116eda2abbcdc3d63d85204470070f32705"
 UPSTREAM = "https://github.com/ggml-org/llama.cpp"
-# Where the owner publishes the zips. A release per pin: tag llama-tts-server-<commit7>.
+# whisper.cpp's release tags this script builds, each with the commit it named when its build was
+# measured. The catalog's Windows whisper-server builds are whisper.cpp's own zips of b5130; the Mac
+# build of the same tag was measured on an M2 (MAC-METAL1, 2026-12-05). Fetched by the tag and
+# checked against the commit, so a tag moved upstream fails the build.
+WHISPER_TAGS = {"b5130": "927cfce34f31707e17f2bff35c349632fb9e2c3a"}
+WHISPER_PIN = "b5130"
+# Where the owner publishes the zips. A release per pin: tag llama-tts-server-<commit7> or
+# whisper-server-<tag>.
 RELEASES = "https://github.com/marbleworks/tropalm-runtime/releases/download"
-PROGRAM = "llama-tts-server"
 
-COMMON = ["-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
-          "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_CURL=OFF"]
+PROGRAMS = {
+    "llama": {
+        "upstream": UPSTREAM,
+        "pin": PIN,
+        "release": "llama-tts-server",
+        "name": "Speech server",
+        "target": "llama-server",
+        "licence": "llama.cpp",
+        "common": ["-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                   "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_CURL=OFF"],
+    },
+    "whisper": {
+        "upstream": "https://github.com/ggml-org/whisper.cpp",
+        "pin": WHISPER_PIN,
+        "release": "whisper-server",
+        "name": "whisper-server",
+        "target": "whisper-server",
+        "licence": "whisper.cpp",
+        "common": ["-DCMAKE_BUILD_TYPE=Release", "-DWHISPER_BUILD_TESTS=OFF", "-DWHISPER_BUILD_EXAMPLES=ON",
+                   "-DWHISPER_BUILD_SERVER=ON", "-DWHISPER_CURL=OFF", "-DWHISPER_SDL2=OFF"],
+        "flavours": ["metal"],
+    },
+}
+
+# Code whisper-server compiles in whose notice is only in its own header: (path, name, the words
+# its notice opens with, or None for the header's leading // comment).
+WHISPER_VENDORED = [
+    ("examples/server/httplib.h", "cpp-httplib", None),
+    ("examples/json.hpp", "nlohmann-json", None),
+    ("examples/miniaudio.h", "miniaudio", "This software is available as a choice of the following licenses."),
+]
 FLAVOURS = {
     "cpu": ["-DBUILD_SHARED_LIBS=ON", "-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=OFF", "-DGGML_CPU_ALL_VARIANTS=ON"],
     "cuda": ["-DBUILD_SHARED_LIBS=ON", "-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=OFF", "-DGGML_CPU_ALL_VARIANTS=ON", "-DGGML_CUDA=ON"],
@@ -92,15 +133,40 @@ def run(cmd, cwd=None, env=None):
 # --- the source ----------------------------------------------------------------------------------
 
 def source(opts):
+    program = PROGRAMS[opts.program]
+    pin = opts.commit or program["pin"]
+    if opts.program == "whisper" and pin not in WHISPER_TAGS:
+        raise SystemExit("whisper.cpp tag %r has no measured commit in WHISPER_TAGS" % pin)
     dest = os.path.abspath(opts.dest)
     if not os.path.isdir(os.path.join(dest, ".git")):
         os.makedirs(dest, exist_ok=True)
         run(["git", "init", "-q", dest])
-        run(["git", "-C", dest, "remote", "add", "origin", UPSTREAM])
+        run(["git", "-C", dest, "remote", "add", "origin", program["upstream"]])
     # The PR's head is fetched by hash: the branch may move (a rebase) and the pin must not.
-    run(["git", "-C", dest, "fetch", "--depth", "1", "origin", opts.commit])
+    # whisper.cpp's is fetched by its release tag and checked against the commit the tag named.
+    ref = pin if opts.program == "llama" else "refs/tags/" + pin
+    run(["git", "-C", dest, "fetch", "--depth", "1", "origin", ref])
     run(["git", "-C", dest, "checkout", "-q", "FETCH_HEAD"])
-    say("source at %s (%s)" % (dest, opts.commit))
+    if opts.program == "whisper":
+        commit = head_of(dest)
+        if commit != WHISPER_TAGS[pin]:
+            raise SystemExit("whisper.cpp tag %s is at %s, not %s" % (pin, commit, WHISPER_TAGS[pin]))
+    say("source at %s (%s)" % (dest, pin))
+
+
+def head_of(src):
+    return subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def version_of(program, commit):
+    """The word naming a build in its zip and release: llama.cpp's commit, or whisper.cpp's tag."""
+    if program == "llama":
+        return commit[:7]
+    tags = [tag for tag, at in WHISPER_TAGS.items() if at == commit]
+    if not tags:
+        raise SystemExit("whisper.cpp commit %s is no tag in WHISPER_TAGS" % commit)
+    return tags[0]
 
 
 # --- the CUDA toolkit ----------------------------------------------------------------------------
@@ -165,13 +231,16 @@ def vs_tool(vs, *parts):
 
 
 def build(opts):
+    program = PROGRAMS[opts.program]
     src = os.path.abspath(opts.source)
     out = os.path.abspath(opts.out)
     flavour = opts.flavour
+    if flavour not in program.get("flavours", FLAVOURS):
+        raise SystemExit("%s builds only %s" % (opts.program, ", ".join(program["flavours"])))
     work = os.path.join(src, "build-runtime-" + flavour)
-    commit = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True,
-                            check=True).stdout.strip()
-    defines = COMMON + FLAVOURS[flavour]
+    commit = head_of(src)
+    version = version_of(opts.program, commit)
+    defines = program["common"] + FLAVOURS[flavour]
     env = dict(os.environ)
     if flavour == "cuda":
         cuda_root = os.path.abspath(opts.cuda_root or env.get("CUDA_PATH", ""))
@@ -192,7 +261,7 @@ def build(opts):
                     "-DCMAKE_MAKE_PROGRAM=%s" % vs_tool(vs, "Ninja", "ninja.exe")]
     configure = '%s -S "%s" -B "%s" -G Ninja %s' % (cmake, src, work, " ".join('"%s"' % d for d in defines))
     jobs = opts.jobs or os.cpu_count() or 4
-    compile_ = '%s --build "%s" --target llama-server -j %d' % (cmake, work, jobs)
+    compile_ = '%s --build "%s" --target %s -j %d' % (cmake, work, program["target"], jobs)
     if vs:
         run(in_msvc(configure, vs), env=env)
         run(in_msvc(compile_, vs), env=env)
@@ -201,13 +270,13 @@ def build(opts):
         run(compile_, env=env)
 
     os_word, arch = ("win", "x64") if os.name == "nt" else ("macos", "arm64" if platform.machine() == "arm64" else "x64")
-    name = "%s-%s-%s-%s-%s" % (PROGRAM, commit[:7], os_word, flavour, arch)
+    name = "%s-%s-%s-%s-%s" % (program["release"], version, os_word, flavour, arch)
     stage = os.path.join(out, name)
     if os.path.exists(stage):
         shutil.rmtree(stage)
     os.makedirs(os.path.join(stage, "licenses"))
     bin_dir = os.path.join(work, "bin")
-    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    exe = program["target"] + (".exe" if os.name == "nt" else "")
     for path in glob.glob(os.path.join(bin_dir, "*")):
         leaf = os.path.basename(path)
         # The server and every library it loads; not the other tools the tree built on the way.
@@ -224,7 +293,7 @@ def build(opts):
             found = [p for r in redist for p in glob.glob(os.path.join(r, "Microsoft.VC*", leaf))]
             if found:
                 shutil.copy2(found[-1], stage)
-    shutil.copy2(os.path.join(src, "LICENSE"), os.path.join(stage, "licenses", "LICENSE-llama.cpp"))
+    shutil.copy2(os.path.join(src, "LICENSE"), os.path.join(stage, "licenses", "LICENSE-" + program["licence"]))
     for path in glob.glob(os.path.join(src, "licenses", "*")):
         shutil.copy2(path, os.path.join(stage, "licenses"))
     # The code vendored under vendor/ is compiled into the server (cpp-httplib into it, the hashes
@@ -233,13 +302,25 @@ def build(opts):
     for path in glob.glob(os.path.join(src, "vendor", "**", "LICENSE*"), recursive=True):
         folder = os.path.basename(os.path.dirname(path))
         shutil.copy2(path, os.path.join(stage, "licenses", "LICENSE-" + folder))
+    if opts.program == "whisper":
+        # whisper.cpp vendors its server's HTTP and JSON code and its audio decoder as single headers
+        # whose notices are in the header itself; each notice is carried as the header has it.
+        for path, name, start in WHISPER_VENDORED:
+            with open(os.path.join(src, *path.split("/")), encoding="utf-8") as fh:
+                notice = header_notice(fh.read().splitlines(), start, path)
+            with open(os.path.join(stage, "licenses", "LICENSE-" + name), "w", encoding="utf-8") as fh:
+                fh.write("From whisper.cpp's %s:\n\n%s\n" % (path, notice))
     if flavour == "cuda":
         # NVIDIA's runtime libraries ride in the zip; every redistributable archive carries the
         # CUDA EULA at its root, which the toolkit assembled by `cuda` keeps as LICENSE.
         shutil.copy2(os.path.join(env["CUDA_PATH"], "LICENSE"), os.path.join(stage, "licenses", "LICENSE-CUDA"))
     with open(os.path.join(stage, "licenses", "SOURCE.txt"), "w", encoding="utf-8") as fh:
-        fh.write("llama.cpp %s (%s, PR #26603 head)\nbuilt by tools/runtime/build.py, flavour %s\n"
-                 % (commit, UPSTREAM, flavour))
+        if opts.program == "llama":
+            fh.write("llama.cpp %s (%s, PR #26603 head)\nbuilt by tools/runtime/build.py, flavour %s\n"
+                     % (commit, UPSTREAM, flavour))
+        else:
+            fh.write("whisper.cpp %s (%s, tag %s)\nbuilt by tools/runtime/build.py, flavour %s\n"
+                     % (commit, program["upstream"], version, flavour))
 
     zip_path = os.path.join(out, name + ".zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
@@ -254,7 +335,27 @@ def build(opts):
                 with open(full, "rb") as fh:
                     z.writestr(info, fh.read())
     shutil.rmtree(stage)
-    write_entry(zip_path, flavour, commit)
+    write_entry(zip_path, flavour, opts.program, commit)
+
+
+def header_notice(lines, start, path):
+    """The notice a vendored header carries: its leading // comment, or from the line opening with
+    `start` to the end of the comment it is in."""
+    if start is None:
+        taken = []
+        for line in lines:
+            if not line.startswith("//"):
+                break
+            taken.append(line[2:].rstrip())
+    else:
+        at = next((i for i, line in enumerate(lines) if line.strip().startswith(start)), None)
+        if at is None:
+            raise SystemExit("%s no longer has %r" % (path, start))
+        end = next((i for i in range(at, len(lines)) if lines[i].strip() == "*/"), len(lines))
+        taken = [line.rstrip() for line in lines[at:end]]
+    if not any("License" in line or "license" in line for line in taken):
+        raise SystemExit("%s: no licence in the notice read" % path)
+    return "\n".join(taken).strip("\n")
 
 
 def unpacked_bytes(zip_path):
@@ -262,16 +363,21 @@ def unpacked_bytes(zip_path):
         return sum(i.file_size for i in z.infolist())
 
 
-def write_entry(zip_path, flavour, commit):
+def write_entry(zip_path, flavour, program_key, commit):
+    program = PROGRAMS[program_key]
+    version = version_of(program_key, commit)
     leaf = os.path.basename(zip_path)
     name = leaf[:-4]
     os_word = "windows" if "-win-" in name else "macos"
     arch = name.rsplit("-", 1)[-1]
-    tag = "%s-%s" % (PROGRAM, commit[:7])
+    tag = "%s-%s" % (program["release"], version)
+    # The licence is read at the pin itself: llama.cpp's commit, whisper.cpp's tag (as the catalog's
+    # Windows whisper-server entries name it).
+    licence_at = commit if program_key == "llama" else version
     entry = {
         "id": name,
-        "name": "Speech server (%s)" % {"cpu": "CPU", "cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal"}[flavour],
-        "program": PROGRAM,
+        "name": "%s (%s)" % (program["name"], {"cpu": "CPU", "cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal"}[flavour]),
+        "program": program["release"],
         "build": flavour,
         "os": os_word,
         "arch": arch,
@@ -279,8 +385,8 @@ def write_entry(zip_path, flavour, commit):
                    "bytes": os.path.getsize(zip_path)}],
         "unpack": "zip",
         "unpackedBytes": unpacked_bytes(zip_path),
-        "exe": "llama-server.exe" if os_word == "windows" else "llama-server",
-        "licence": {"name": "MIT", "url": "https://github.com/ggml-org/llama.cpp/blob/%s/LICENSE" % commit},
+        "exe": program["target"] + (".exe" if os_word == "windows" else ""),
+        "licence": {"name": "MIT", "url": "%s/blob/%s/LICENSE" % (program["upstream"], licence_at)},
         "minGameVersion": 1,
     }
     with open(zip_path + ".json", "w", encoding="utf-8") as fh:
@@ -291,8 +397,9 @@ def write_entry(zip_path, flavour, commit):
 
 
 def entry(opts):
-    commit = opts.commit
-    write_entry(os.path.abspath(opts.zip), opts.flavour, commit)
+    pin = opts.commit or PROGRAMS[opts.program]["pin"]
+    commit = pin if opts.program == "llama" else WHISPER_TAGS[pin]
+    write_entry(os.path.abspath(opts.zip), opts.flavour, opts.program, commit)
 
 
 def main(argv):
@@ -300,7 +407,8 @@ def main(argv):
     sub = ap.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("source")
     s.add_argument("--dest", required=True)
-    s.add_argument("--commit", default=PIN)
+    s.add_argument("--program", choices=sorted(PROGRAMS), default="llama")
+    s.add_argument("--commit", help="llama.cpp's commit, or whisper.cpp's tag; the program's pin by default")
     c = sub.add_parser("cuda")
     c.add_argument("--version", required=True, help="a redistrib_<version>.json NVIDIA publishes, e.g. 12.8.1")
     c.add_argument("--dest", required=True)
@@ -308,6 +416,7 @@ def main(argv):
     b.add_argument("--source", required=True)
     b.add_argument("--flavour", choices=sorted(FLAVOURS), required=True)
     b.add_argument("--out", required=True)
+    b.add_argument("--program", choices=sorted(PROGRAMS), default="llama")
     b.add_argument("--cuda-root")
     b.add_argument("--jobs", type=int, default=0)
     b.add_argument("--vs-version", default="[17.0,18.0)",
@@ -315,7 +424,8 @@ def main(argv):
     e = sub.add_parser("entry")
     e.add_argument("zip")
     e.add_argument("--flavour", choices=sorted(FLAVOURS), required=True)
-    e.add_argument("--commit", default=PIN)
+    e.add_argument("--program", choices=sorted(PROGRAMS), default="llama")
+    e.add_argument("--commit", help="llama.cpp's commit, or whisper.cpp's tag; the program's pin by default")
     opts = ap.parse_args(argv)
     {"source": source, "cuda": cuda, "build": build, "entry": entry}[opts.verb](opts)
 
