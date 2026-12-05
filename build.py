@@ -305,10 +305,10 @@ def build(opts):
     if opts.program == "whisper":
         # whisper.cpp vendors its server's HTTP and JSON code and its audio decoder as single headers
         # whose notices are in the header itself; each notice is carried as the header has it.
-        for path, name, start in WHISPER_VENDORED:
+        for path, vendored, start in WHISPER_VENDORED:
             with open(os.path.join(src, *path.split("/")), encoding="utf-8") as fh:
                 notice = header_notice(fh.read().splitlines(), start, path)
-            with open(os.path.join(stage, "licenses", "LICENSE-" + name), "w", encoding="utf-8") as fh:
+            with open(os.path.join(stage, "licenses", "LICENSE-" + vendored), "w", encoding="utf-8") as fh:
                 fh.write("From whisper.cpp's %s:\n\n%s\n" % (path, notice))
     if flavour == "cuda":
         # NVIDIA's runtime libraries ride in the zip; every redistributable archive carries the
